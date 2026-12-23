@@ -1,0 +1,69 @@
+name: Publish
+
+on:
+  push:
+    branches:
+      - incoming
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pushed release
+        uses: actions/checkout@v4
+        with:
+          path: incoming
+          persist-credentials: false
+
+      # The key and the script that are trusted come from main.
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main
+          persist-credentials: false
+
+      - name: Find the newest published build
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          current=$(jq -r '.tag' incoming/release.json)
+          tags=$(gh release list --limit 2 --json tagName --jq '.[].tagName')
+          newest=$(printf '%s\n' "$tags" | sed -n '1p')
+          # A re-run of a published release compares with the one before it.
+          if [ "$newest" = "$current" ]; then
+              newest=$(printf '%s\n' "$tags" | sed -n '2p')
+          fi
+          build=${newest##*-}
+          printf 'build=%s\n' "${build:-0}" >> "$GITHUB_OUTPUT"
+
+      - name: Check and publish the release
+        working-directory: incoming
+        env:
+          UPDATE_PUBLIC_KEY_FILE: ${{ github.workspace }}/main/update-public-key.txt
+          LATEST_BUILD: ${{ steps.newest.outputs.build }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: sh "$GITHUB_WORKSPACE/main/scripts/publish.sh"
+
+      - name: Keep the newest 30 releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          old=$(gh release list --limit 200 --json tagName --jq '.[30:][].tagName')
+          printf '%s\n' "$old" | while IFS= read -r tag; do
+              [ -n "$tag" ] || continue
+              gh release delete "$tag" --yes --cleanup-tag
+          done
