@@ -22,6 +22,7 @@ The apps check these signatures themselves before installing anything.
 
 ## Publishing
 
-Releases are published by an automated pipeline. The newest 30 are kept.
+Releases are published by an automated pipeline: a scheduled workflow checks for a new release about every five
+minutes. The newest 30 are kept.
 
 © 2026 V² Group Pty. Ltd. All rights reserved.

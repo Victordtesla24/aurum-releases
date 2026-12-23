@@ -97,6 +97,11 @@ while IFS= read -r f; do
     need_file "$f"
     set -- "$@" "$f"
 done < "$tmp/files"
+for entry in * .[!.]* ..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    case $entry in .git | release.json | "$notes") continue ;; esac
+    grep -qxF -e "$entry" "$tmp/files" || die "unexpected file: $entry"
+done
 
 # 2. Signatures, against the public key given by the workflow.
 openssl pkeyutl -help 2>&1 | grep -q -e -rawin || die "this openssl cannot verify Ed25519; OpenSSL 3 is needed"
@@ -115,8 +120,27 @@ sig=$(trim "$(cat agents.json.sig)")
 { is_base64 "$sig" 88 '==' && verify "$sig" "$tmp/agents.msg"; } ||
     die "agents.json.sig does not verify agents.json"
 
-# Prints the number of enclosures outside comments and CDATA, then url and signature of the last one.
-awk '
+# The signed manifest must describe this release and these files.
+err=$(jq -r --slurpfile r release.json '
+    if .build != $r[0].build then "agents.json build is not \($r[0].build)"
+    elif .version != $r[0].version then "agents.json version is not \($r[0].version)"
+    elif (.assets | (type != "array" and type != "object") or length == 0) then "agents.json lists no assets"
+    else empty end
+' agents.json 2> /dev/null) || die "agents.json is not a JSON object"
+[ -z "$err" ] || die "$err"
+jq -r '.assets[] | "\(.size) \(.sha256) \(.url | split("/") | last)"' agents.json > "$tmp/assets" 2> /dev/null ||
+    die "agents.json has an asset without a url"
+while read -r size sum name; do
+    grep -qxF -e "$name" "$tmp/files" || die "agents.json names a file not in files: $name"
+    [ "$size" = "$(($(wc -c < "$name")))" ] || die "agents.json size does not match $name"
+    hash=$(openssl dgst -sha256 -r < "$name")
+    [ "$sum" = "${hash%% *}" ] || die "agents.json sha256 does not match $name"
+done < "$tmp/assets"
+
+# Prints the number of enclosures outside comments and CDATA, then url and signature of the last one,
+# then 1 when there is a sparkle:version (element or attribute) and each one equals the build.
+awk -v build="$build" '
+    function version(v) { gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", v); seen = 1; if (v != build) bad = 1 }
     { doc = doc $0 "\n" }
     END {
         while (1) {
@@ -129,6 +153,11 @@ awk '
             doc = substr(doc, p + length(e))
         }
         doc = out doc
+        rest = doc
+        while (match(rest, /<sparkle:version>[^<]*<\/sparkle:version>/)) {
+            version(substr(rest, RSTART + 17, RLENGTH - 35))
+            rest = substr(rest, RSTART + RLENGTH)
+        }
         while (match(doc, /<enclosure[ \t\r\n\/>]/)) {
             n++
             doc = substr(doc, RSTART + 10)
@@ -143,14 +172,17 @@ awk '
         print n + 0
         print attr["url"]
         print attr["sparkle:edSignature"]
+        if ("sparkle:version" in attr) version(attr["sparkle:version"])
+        print (seen && !bad) ? 1 : 0
     }
 ' appcast.xml > "$tmp/enclosure"
-{ read -r count; read -r url; read -r sig; } < "$tmp/enclosure" || die "cannot read the appcast enclosure"
+{ read -r count; read -r url; read -r sig; read -r same_version; } < "$tmp/enclosure" || die "cannot read the appcast enclosure"
 [ "$count" -eq 1 ] || die "appcast.xml must hold exactly one enclosure, found $count"
 case $url in
     */"$tag/$dmg") ;;
     *) die "appcast enclosure url does not end with /$tag/$dmg" ;;
 esac
+[ "$same_version" -eq 1 ] || die "appcast sparkle:version is not $build"
 is_base64 "$sig" 88 '==' || die "appcast enclosure has no valid sparkle:edSignature"
 verify "$sig" "$dmg" || die "appcast signature does not verify $dmg"
 
@@ -159,8 +191,14 @@ if [ -n "$dry_run" ]; then
     echo "would publish $tag: $# files"
     exit 0
 fi
-if gh release view "$tag" > /dev/null 2>&1; then
-    echo "already published"
-    exit 0
+# A failing view means there is no release yet. A draft is left by an interrupted upload.
+if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2> /dev/null); then
+    case $draft in
+        false)
+            echo "already published"
+            exit 0
+            ;;
+        true) gh release delete "$tag" --yes ;;
+    esac
 fi
-gh release create "$tag" "$@" --title "$title" --notes-file "$notes"
+gh release create "$tag" "$@" --title "$title" --notes-file "$notes" --latest

@@ -4,6 +4,7 @@
 set -eu
 
 publish=$(cd "$(dirname "$0")" && pwd)/publish.sh
+builds=${publish%/*}/builds.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/aurum-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -39,6 +40,7 @@ enclosure() {
 appcast() {
     {
         printf '<?xml version="1.0"?>\n<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">\n<channel><item>\n'
+        printf '<sparkle:version>%s</sparkle:version>\n' "${sparkle:-17}"
         cat
         printf '</item></channel></rss>\n'
     } > "$dir/appcast.xml"
@@ -60,7 +62,13 @@ JSON
 for f in notes.md "$dmg" aurum-agent-linux-amd64 aurum-agent-linux-arm64 aurum-agent-darwin-arm64; do
     printf 'fixture %s\n' "$f" > "$dir/$f"
 done
-printf '{"version":"0.1.0"}\n' > "$dir/agents.json"
+assets='[]'
+for f in aurum-agent-linux-amd64 aurum-agent-linux-arm64 aurum-agent-darwin-arm64; do
+    hash=$(openssl dgst -sha256 -r < "$dir/$f")
+    assets=$(printf '%s' "$assets" | jq -c --arg u "https://example.invalid/releases/download/$tag/$f" \
+        --argjson s "$(wc -c < "$dir/$f")" --arg h "${hash%% *}" '. + [{url: $u, size: $s, sha256: $h}]')
+done
+printf '{"version":"0.1.0","build":17,"assets":%s}\n' "$assets" > "$dir/agents.json"
 sign_agents "$work/key.pem"
 dmgsig=$(sign "$work/key.pem" "$dir/$dmg")
 enclosure "$dmgsig" | appcast
@@ -151,6 +159,97 @@ refuses "enclosure only in a comment" "appcast.xml must hold exactly one enclosu
 fresh; enclosure "" | appcast
 refuses "enclosure without a signature" "appcast enclosure has no valid sparkle:edSignature"
 fresh; refuses "misspelled --dry-run" "usage: publish.sh [--dry-run]" --dryrun
+
+# agents <jq filter>: changes agents.json and signs it again
+agents() {
+    jq "$1" "$dir/agents.json" > "$work/json"
+    cp "$work/json" "$dir/agents.json"
+    sign_agents "$work/key.pem"
+}
+
+a=aurum-agent-linux-amd64
+fresh; agents '.build = 16'; refuses "manifest build differs" "agents.json build is not 17"
+fresh; agents '.version = "0.1.1"'; refuses "manifest version differs" "agents.json version is not 0.1.0"
+fresh; agents '.assets = []'; refuses "manifest without assets" "agents.json lists no assets"
+fresh; agents '.assets[0].sha256 = ("0" * 64)'; refuses "asset sha256 differs" "agents.json sha256 does not match $a"
+fresh; agents '.assets[0].size += 1'; refuses "asset size differs" "agents.json size does not match $a"
+fresh; agents '.assets[0].url = "https://example.invalid/x/other"'
+refuses "asset not in files" "agents.json names a file not in files: other"
+fresh; sparkle=16; enclosure "$dmgsig" | appcast; sparkle=
+refuses "sparkle:version differs" "appcast sparkle:version is not 17"
+fresh; printf x > "$dir/extra.sh"; refuses "unexpected file" "unexpected file: extra.sh"
+fresh; mkdir -p "$dir/.github/workflows"; refuses "unexpected .github folder" "unexpected file: .github"
+fresh; mkdir "$dir/.git"; run --dry-run
+if [ "$status" -eq 0 ]; then report ok ".git folder is allowed"; else report bad ".git folder is allowed"; fi
+
+# A stub gh that records its arguments and answers "release view" as GH_STATE says.
+mkdir "$work/bin"
+cat > "$work/bin/gh" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GH_LOG"
+[ "$1 $2" = "release view" ] || exit 0
+case $GH_STATE in
+    draft) echo true ;;
+    published) echo false ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$work/bin/gh"
+PATH=$work/bin:$PATH
+GH_LOG=$work/gh.log
+export GH_LOG GH_STATE
+
+view="release view $tag --json isDraft --jq .isDraft"
+create="release create $tag $dmg appcast.xml aurum-agent-linux-amd64 aurum-agent-linux-arm64 aurum-agent-darwin-arm64 agents.json agents.json.sig --title Aurum 0.1.0 (17) --notes-file notes.md --latest"
+
+# publishes <case name> <GH_STATE> <expected gh calls>
+publishes() {
+    fresh
+    : > "$GH_LOG"
+    GH_STATE=$2
+    run
+    if [ "$status" -eq 0 ] && [ "$(cat "$GH_LOG")" = "$3" ]; then
+        report ok "$1"
+    else
+        report bad "$1"
+    fi
+}
+
+publishes "no release yet: create once" none "$view
+$create"
+publishes "draft: delete, then create" draft "$view
+release delete $tag --yes
+$create"
+publishes "already published: no create" published "$view"
+
+# builds <case name> <subcommand> <tags> <expected output, sorted>
+builds() {
+    status=0
+    printf '%s' "$3" | "${PUBLISH_SHELL:-sh}" "$builds" "$2" > "$work/out" 2> "$work/err" || status=$?
+    if [ "$status" -eq 0 ] && [ "$(sort "$work/out")" = "$4" ]; then
+        report ok "$1"
+    else
+        report bad "$1"
+    fi
+}
+
+other='nightly
+v1.2.3
+v1.2.3-999-rc
+x-v1.2.3-999
+'
+many=$(i=1; while [ "$i" -le 32 ]; do printf 'v0.1.0-%d\n' "$i"; i=$((i + 1)); done)
+builds "newest: no tags" newest "" 0
+builds "newest: only other tags" newest "$other" 0
+builds "newest: mixed tags" newest "v0.1.0-9
+${other}v0.1.0-100
+v0.2.0-20
+" 100
+builds "prune-list: 32 releases and other tags" prune-list "$other$many
+" "v0.1.0-1
+v0.1.0-2"
+builds "prune-list: 30 releases" prune-list "$(printf '%s\n' "$many" | sed -n '3,$p')
+" ""
 
 printf '%d cases, %d failed\n' "$total" "$failed"
 [ "$failed" -eq 0 ]

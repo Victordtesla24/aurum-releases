@@ -1,9 +1,11 @@
 name: Publish
 
+# This file has no push trigger. The branch incoming is read as data only, and
+# everything this workflow executes comes from main.
 on:
-  push:
-    branches:
-      - incoming
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,14 +17,8 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Check out the pushed release
-        uses: actions/checkout@v4
-        with:
-          path: incoming
-          persist-credentials: false
-
-      # The key and the script that are trusted come from main.
       - name: Check out main
         uses: actions/checkout@v4
         with:
@@ -30,24 +26,57 @@ jobs:
           path: main
           persist-credentials: false
 
-      - name: Find the newest published build
-        id: newest
+      - name: Look for the branch incoming
+        id: branch
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -eu
+          status=0
+          git ls-remote --exit-code --heads "$REPO_URL" refs/heads/incoming || status=$?
+          case $status in
+              0) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+              2) echo "There is no branch incoming: nothing to publish." ;;
+              *) exit "$status" ;;
+          esac
+
+      - name: Check out the pushed release
+        if: steps.branch.outputs.exists == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: incoming
+          path: incoming
+          persist-credentials: false
+
+      - name: Skip a release that is already published
+        id: release
+        if: steps.branch.outputs.exists == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          current=$(jq -r '.tag' incoming/release.json)
-          tags=$(gh release list --limit 2 --json tagName --jq '.[].tagName')
-          newest=$(printf '%s\n' "$tags" | sed -n '1p')
-          # A re-run of a published release compares with the one before it.
-          if [ "$newest" = "$current" ]; then
-              newest=$(printf '%s\n' "$tags" | sed -n '2p')
+          tag=$(jq -r '.tag' incoming/release.json)
+          # A failing view means there is no release yet; a draft is not published.
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2> /dev/null) || draft=
+          if [ "$draft" != false ]; then
+              echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-          build=${newest##*-}
-          printf 'build=%s\n' "${build:-0}" >> "$GITHUB_OUTPUT"
+
+      - name: Find the newest published build
+        id: newest
+        if: steps.release.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tags=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')
+          build=$(printf '%s\n' "$tags" | sh main/scripts/builds.sh newest)
+          printf 'build=%s\n' "$build" >> "$GITHUB_OUTPUT"
 
       - name: Check and publish the release
+        if: steps.release.outputs.publish == 'true'
         working-directory: incoming
         env:
           UPDATE_PUBLIC_KEY_FILE: ${{ github.workspace }}/main/update-public-key.txt
@@ -57,12 +86,14 @@ jobs:
         run: sh "$GITHUB_WORKSPACE/main/scripts/publish.sh"
 
       - name: Keep the newest 30 releases
+        if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          old=$(gh release list --limit 200 --json tagName --jq '.[30:][].tagName')
+          tags=$(gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')
+          old=$(printf '%s\n' "$tags" | sh main/scripts/builds.sh prune-list)
           printf '%s\n' "$old" | while IFS= read -r tag; do
               [ -n "$tag" ] || continue
               gh release delete "$tag" --yes --cleanup-tag
